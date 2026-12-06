@@ -39,8 +39,8 @@ jobs:
           python - <<'PY'
           import json
           from pathlib import Path
-          data = json.loads(Path('work/input.json').read_text())
-          if data.get('id') is None or not isinstance(data.get('config'), dict):
+          data=json.loads(Path('work/input.json').read_text())
+          if not data.get('id') or not isinstance(data.get('config'), dict):
               raise SystemExit('Respons backend tidak memuat data build yang valid.')
           PY
           if python -c "import json;raise SystemExit(0 if json.load(open('work/input.json'))['hasSource'] else 1)"; then
@@ -59,7 +59,6 @@ jobs:
             -H 'Content-Type: application/json' \
             -d '{"status":"running","message":"Input diterima oleh runner GitHub."}' \
             "$BACKEND_URL/api/worker/builds/$BUILD_ID/status"
-
       - name: Simpan input untuk job build terisolasi
         uses: actions/upload-artifact@v7
         with:
@@ -78,70 +77,61 @@ jobs:
         uses: actions/checkout@v7
         with:
           persist-credentials: false
-
       - name: Download input build
         uses: actions/download-artifact@v8
         with:
           name: build-input
           path: work
-
       - name: Setup Python
         uses: actions/setup-python@v7
         with:
           python-version: '3.13'
-
       - name: Setup Java
         uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '17'
-
       - name: Setup Android SDK
         uses: android-actions/setup-android@v4
-
-      - name: Install Android SDK platform and build tools
+      - name: Install Android SDK platforms and build tools
         shell: bash
         run: |
           set -euo pipefail
-          sdkmanager --install "platforms;android-36" "build-tools;36.0.0"
+          sdkmanager --install \
+            "platforms;android-35" \
+            "platforms;android-36" \
+            "platform-tools" \
+            "build-tools;35.0.0" \
+            "build-tools;36.0.0"
           yes | sdkmanager --licenses >/dev/null || true
-
       - name: Install image processing dependency
         run: python -m pip install --disable-pip-version-check 'Pillow>=11,<13'
-
       - name: Generate or prepare Android project
-        id: prepare_project
         shell: bash
         run: |
           set -euo pipefail
           python scripts/build_project.py --input work/input.json --workdir work --output dist
           test -s work/project-root.txt
-          PROJECT_DIR="$(cat work/project-root.txt)"
+          PROJECT_DIR="$(realpath "$(cat work/project-root.txt)")"
           test -d "$PROJECT_DIR"
-          PROJECT_DIR="$(realpath "$PROJECT_DIR")"
-          PROJECT_DIR_REL="$(realpath --relative-to="$GITHUB_WORKSPACE" "$PROJECT_DIR")"
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
-          echo "project_dir=$PROJECT_DIR_REL" >> "$GITHUB_OUTPUT"
           python - <<'PY' >> "$GITHUB_ENV"
           import json
-          d = json.load(open('work/input.json'))['config']
-          print('EXPECTED_PACKAGE=' + d['packageName'])
-          print('EXPECTED_VERSION_CODE=' + str(d['versionCode']))
-          print('EXPECTED_VERSION_NAME=' + d['versionName'])
-          print('EXPECTED_MIN_SDK=' + str(d.get('minAndroid', 23)))
+          d=json.load(open('work/input.json'))['config']
+          print('EXPECTED_PACKAGE='+d['packageName'])
+          print('EXPECTED_VERSION_CODE='+str(d['versionCode']))
+          print('EXPECTED_VERSION_NAME='+d['versionName'])
+          print('EXPECTED_MIN_SDK='+str(d.get('minAndroid',23)))
           PY
-          echo "Project Gradle ditemukan: $PROJECT_DIR_REL"
-
-      # IMPORTANT: project preparation must run before setup-gradle.
-      # For uploaded ZIPs, the Gradle root may be nested several folders deep.
-      - name: Setup Gradle for the prepared Android project
+          echo "Prepared Gradle project: $PROJECT_DIR"
+      # The Gradle project has to exist before setup-gradle scans the workspace.
+      # setup-gradle auto-detects the nested root project; build-root-directory is not a supported v6 input.
+      - name: Setup compatible Gradle
         uses: gradle/actions/setup-gradle@v6
         with:
-          build-root-directory: ${{ steps.prepare_project.outputs.project_dir }}
-          gradle-version: '8.13'
+          gradle-version: '8.10.2'
           cache-provider: basic
           validate-wrappers: true
-
       - name: Compile debug APK
         shell: bash
         run: |
@@ -163,17 +153,14 @@ jobs:
           mkdir -p "$GITHUB_WORKSPACE/dist"
           mapfile -t APK_CANDIDATES < <(find "$PROJECT_DIR" -type f -path '*/build/outputs/apk/*' -name '*.apk' ! -path '*/androidTest/*' ! -path '*/test/*' | sort)
           if [ "${#APK_CANDIDATES[@]}" -eq 0 ]; then
-            echo 'Gradle selesai tetapi APK debug tidak ditemukan.'
-            exit 1
+            echo 'Gradle selesai tetapi APK tidak ditemukan.'; exit 1
           fi
           if [ "${#APK_CANDIDATES[@]}" -gt 1 ]; then
-            echo 'Proyek menghasilkan beberapa APK (misalnya product flavor/split). Builder membutuhkan satu APK universal. Hasil yang ditemukan:'
-            printf '%s\n' "${APK_CANDIDATES[@]}"
-            exit 1
+            echo 'Proyek menghasilkan beberapa APK. Builder memerlukan satu APK universal:'
+            printf '%s\n' "${APK_CANDIDATES[@]}"; exit 1
           fi
           cp "${APK_CANDIDATES[0]}" "$GITHUB_WORKSPACE/dist/app-debug.apk"
           test -s "$GITHUB_WORKSPACE/dist/app-debug.apk"
-
       - name: Verify APK signature and metadata
         shell: bash
         run: |
@@ -182,9 +169,7 @@ jobs:
           APKSIGNER="$ANDROID_HOME/build-tools/36.0.0/apksigner"
           AAPT="$ANDROID_HOME/build-tools/36.0.0/aapt"
           ZIPALIGN="$ANDROID_HOME/build-tools/36.0.0/zipalign"
-          test -x "$APKSIGNER" || { echo 'apksigner tidak ditemukan pada Android Build Tools.'; exit 1; }
-          test -x "$AAPT" || { echo 'aapt tidak ditemukan pada Android Build Tools.'; exit 1; }
-          test -x "$ZIPALIGN" || { echo 'zipalign tidak ditemukan pada Android Build Tools.'; exit 1; }
+          test -x "$APKSIGNER" && test -x "$AAPT" && test -x "$ZIPALIGN"
           "$ZIPALIGN" -c -v 4 "$APK"
           "$APKSIGNER" verify --verbose "$APK"
           BADGING=$("$AAPT" dump badging "$APK")
@@ -192,14 +177,13 @@ jobs:
           ACTUAL_VERSION_CODE=$(printf '%s\n' "$BADGING" | sed -n "s/^package:.*versionCode='\([^']*\)'.*/\1/p")
           ACTUAL_VERSION_NAME=$(printf '%s\n' "$BADGING" | sed -n "s/^package:.*versionName='\([^']*\)'.*/\1/p")
           ACTUAL_MIN_SDK=$(printf '%s\n' "$BADGING" | sed -n "s/^sdkVersion:'\([^']*\)'.*/\1/p" | head -n 1)
-          test -n "$ACTUAL_MIN_SDK" || { echo 'Minimum SDK tidak dapat dibaca dari APK.'; exit 1; }
-          test "$ACTUAL_PACKAGE" = "$EXPECTED_PACKAGE" || { echo "Package APK tidak cocok. Diharapkan $EXPECTED_PACKAGE, ditemukan $ACTUAL_PACKAGE."; exit 1; }
-          test "$ACTUAL_VERSION_CODE" = "$EXPECTED_VERSION_CODE" || { echo "Version Code APK tidak cocok. Diharapkan $EXPECTED_VERSION_CODE, ditemukan $ACTUAL_VERSION_CODE."; exit 1; }
-          test "$ACTUAL_VERSION_NAME" = "$EXPECTED_VERSION_NAME" || { echo "Version Name APK tidak cocok. Diharapkan $EXPECTED_VERSION_NAME, ditemukan $ACTUAL_VERSION_NAME."; exit 1; }
-          test "$ACTUAL_MIN_SDK" = "$EXPECTED_MIN_SDK" || { echo "Minimum SDK APK tidak cocok. Diharapkan $EXPECTED_MIN_SDK, ditemukan $ACTUAL_MIN_SDK."; exit 1; }
+          test -n "$ACTUAL_MIN_SDK" || { echo 'Minimum SDK APK tidak dapat dibaca.'; exit 1; }
+          test "$ACTUAL_PACKAGE" = "$EXPECTED_PACKAGE" || { echo "Package salah: $ACTUAL_PACKAGE"; exit 1; }
+          test "$ACTUAL_VERSION_CODE" = "$EXPECTED_VERSION_CODE" || { echo "Version Code salah: $ACTUAL_VERSION_CODE"; exit 1; }
+          test "$ACTUAL_VERSION_NAME" = "$EXPECTED_VERSION_NAME" || { echo "Version Name salah: $ACTUAL_VERSION_NAME"; exit 1; }
+          test "$ACTUAL_MIN_SDK" = "$EXPECTED_MIN_SDK" || { echo "Minimum SDK salah: $ACTUAL_MIN_SDK, diharapkan $EXPECTED_MIN_SDK"; exit 1; }
           echo "APK valid: $ACTUAL_PACKAGE · $ACTUAL_VERSION_NAME ($ACTUAL_VERSION_CODE), minSdk $ACTUAL_MIN_SDK"
           sha256sum "$APK" | tee "$GITHUB_WORKSPACE/dist/SHA256SUMS.txt"
-
       - name: Upload verified APK
         uses: actions/upload-artifact@v7
         with:
@@ -221,7 +205,6 @@ jobs:
         with:
           name: built-apk
           path: dist
-
       - name: Send build result to backend
         env:
           BACKEND_URL: ${{ vars.BACKEND_URL }}
@@ -240,18 +223,16 @@ jobs:
               -F "apk=@dist/app-debug.apk;type=application/vnd.android.package-archive" \
               "$BACKEND_URL/api/worker/builds/$BUILD_ID/result"
           else
-            export MSG="GitHub Actions gagal. Prepare=$PREPARE_RESULT Build=$BUILD_RESULT. Buka log workflow untuk detail kegagalan."
+            export MSG="GitHub Actions gagal. Prepare=$PREPARE_RESULT Build=$BUILD_RESULT. Periksa log workflow."
             python - <<'PY' > fail.json
-          import json, os
-          print(json.dumps({'error': os.environ['MSG']}))
+          import json,os
+          print(json.dumps({'error':os.environ['MSG']}))
           PY
-            curl --fail --silent --show-error --retry 5 --retry-all-errors --retry-delay 2 \
+            curl --silent --show-error --retry 3 --retry-all-errors --retry-delay 2 \
               -X POST -H "Authorization: Bearer $WORKER_SECRET" \
               -H 'Content-Type: application/json' --data-binary @fail.json \
               "$BACKEND_URL/api/worker/builds/$BUILD_ID/fail" || true
-            exit 0
           fi
-
       - name: Laporkan kegagalan pengiriman hasil ke dashboard
         if: failure()
         env:
@@ -262,12 +243,12 @@ jobs:
         run: |
           set -euo pipefail
           if [ -n "${BACKEND_URL:-}" ] && [ -n "${WORKER_SECRET:-}" ]; then
-            export MSG="APK telah dibuat atau workflow mencapai tahap publikasi, tetapi pengiriman hasil ke dashboard gagal. Periksa log job publish."
+            export MSG="Pengiriman hasil ke dashboard gagal. Periksa log job publish."
             python - <<'PY' > fail.json
-          import json, os
-          print(json.dumps({'error': os.environ['MSG']}))
+          import json,os
+          print(json.dumps({'error':os.environ['MSG']}))
           PY
-            curl --fail --silent --show-error --retry 3 --retry-all-errors --retry-delay 2 \
+            curl --silent --show-error --retry 3 --retry-all-errors --retry-delay 2 \
               -X POST -H "Authorization: Bearer $WORKER_SECRET" \
               -H 'Content-Type: application/json' --data-binary @fail.json \
               "$BACKEND_URL/api/worker/builds/$BUILD_ID/fail" || true
