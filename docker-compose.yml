@@ -2,7 +2,11 @@ services:
   nexa-builder:
     build: .
     restart: unless-stopped
-    env_file: .env
+    environment:
+      PORT: 3000
+      MAX_UPLOAD_MB: 100
+      MAX_APK_UPLOAD_MB: 300
+      TRUST_PROXY: 1
     ports:
       - "127.0.0.1:3000:3000"
     volumes:

@@ -4,3 +4,6 @@ data/*
 storage/*
 !data/.gitkeep
 !storage/.gitkeep
+
+__pycache__/
+*.py[cod]

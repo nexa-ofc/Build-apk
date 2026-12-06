@@ -1,0 +1,12 @@
+node_modules
+.git
+.env
+.env.*
+data/*
+!data/.gitkeep
+storage/*
+!storage/.gitkeep
+*.zip
+__pycache__
+*.pyc
+npm-debug.log
