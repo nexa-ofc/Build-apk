@@ -59,6 +59,7 @@ jobs:
             -H 'Content-Type: application/json' \
             -d '{"status":"running","message":"Input diterima oleh runner GitHub."}' \
             "$BACKEND_URL/api/worker/builds/$BUILD_ID/status"
+
       - name: Simpan input untuk job build terisolasi
         uses: actions/upload-artifact@v7
         with:
@@ -105,17 +106,11 @@ jobs:
           sdkmanager --install "platforms;android-36" "build-tools;36.0.0"
           yes | sdkmanager --licenses >/dev/null || true
 
-      - name: Setup Gradle fallback for projects without wrapper
-        uses: gradle/actions/setup-gradle@v6
-        with:
-          gradle-version: '8.13'
-          cache-provider: basic
-          validate-wrappers: true
-
       - name: Install image processing dependency
         run: python -m pip install --disable-pip-version-check 'Pillow>=11,<13'
 
       - name: Generate or prepare Android project
+        id: prepare_project
         shell: bash
         run: |
           set -euo pipefail
@@ -123,22 +118,35 @@ jobs:
           test -s work/project-root.txt
           PROJECT_DIR="$(cat work/project-root.txt)"
           test -d "$PROJECT_DIR"
+          PROJECT_DIR="$(realpath "$PROJECT_DIR")"
+          PROJECT_DIR_REL="$(realpath --relative-to="$GITHUB_WORKSPACE" "$PROJECT_DIR")"
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "project_dir=$PROJECT_DIR_REL" >> "$GITHUB_OUTPUT"
           python - <<'PY' >> "$GITHUB_ENV"
           import json
-          d=json.load(open('work/input.json'))['config']
+          d = json.load(open('work/input.json'))['config']
           print('EXPECTED_PACKAGE=' + d['packageName'])
           print('EXPECTED_VERSION_CODE=' + str(d['versionCode']))
           print('EXPECTED_VERSION_NAME=' + d['versionName'])
           print('EXPECTED_MIN_SDK=' + str(d.get('minAndroid', 23)))
           PY
+          echo "Project Gradle ditemukan: $PROJECT_DIR_REL"
+
+      # IMPORTANT: project preparation must run before setup-gradle.
+      # For uploaded ZIPs, the Gradle root may be nested several folders deep.
+      - name: Setup Gradle for the prepared Android project
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          build-root-directory: ${{ steps.prepare_project.outputs.project_dir }}
+          gradle-version: '8.13'
+          cache-provider: basic
+          validate-wrappers: true
 
       - name: Compile debug APK
         shell: bash
         run: |
           set -euo pipefail
           cd "$PROJECT_DIR"
-          # Never let uploaded Gradle scripts inherit GitHub Actions runtime credentials or command files.
           find "$PROJECT_DIR" -type d -name build -prune -exec rm -rf {} +
           if [ -f ./gradlew ]; then
             chmod +x ./gradlew
@@ -180,14 +188,16 @@ jobs:
           "$ZIPALIGN" -c -v 4 "$APK"
           "$APKSIGNER" verify --verbose "$APK"
           BADGING=$("$AAPT" dump badging "$APK")
-          ACTUAL_PACKAGE=$(printf '%s\n' "$BADGING" | sed -n "s/^package: name='\\([^']*\\)'.*/\\1/p")
-          ACTUAL_VERSION_CODE=$(printf '%s\n' "$BADGING" | sed -n "s/^package:.*versionCode='\\([^']*\\)'.*/\\1/p")
-          ACTUAL_VERSION_NAME=$(printf '%s\n' "$BADGING" | sed -n "s/^package:.*versionName='\\([^']*\\)'.*/\\1/p")
+          ACTUAL_PACKAGE=$(printf '%s\n' "$BADGING" | sed -n "s/^package: name='\([^']*\)'.*/\1/p")
+          ACTUAL_VERSION_CODE=$(printf '%s\n' "$BADGING" | sed -n "s/^package:.*versionCode='\([^']*\)'.*/\1/p")
+          ACTUAL_VERSION_NAME=$(printf '%s\n' "$BADGING" | sed -n "s/^package:.*versionName='\([^']*\)'.*/\1/p")
+          ACTUAL_MIN_SDK=$(printf '%s\n' "$BADGING" | sed -n "s/^sdkVersion:'\([^']*\)'.*/\1/p" | head -n 1)
+          test -n "$ACTUAL_MIN_SDK" || { echo 'Minimum SDK tidak dapat dibaca dari APK.'; exit 1; }
           test "$ACTUAL_PACKAGE" = "$EXPECTED_PACKAGE" || { echo "Package APK tidak cocok. Diharapkan $EXPECTED_PACKAGE, ditemukan $ACTUAL_PACKAGE."; exit 1; }
           test "$ACTUAL_VERSION_CODE" = "$EXPECTED_VERSION_CODE" || { echo "Version Code APK tidak cocok. Diharapkan $EXPECTED_VERSION_CODE, ditemukan $ACTUAL_VERSION_CODE."; exit 1; }
           test "$ACTUAL_VERSION_NAME" = "$EXPECTED_VERSION_NAME" || { echo "Version Name APK tidak cocok. Diharapkan $EXPECTED_VERSION_NAME, ditemukan $ACTUAL_VERSION_NAME."; exit 1; }
           test "$ACTUAL_MIN_SDK" = "$EXPECTED_MIN_SDK" || { echo "Minimum SDK APK tidak cocok. Diharapkan $EXPECTED_MIN_SDK, ditemukan $ACTUAL_MIN_SDK."; exit 1; }
-          echo "APK valid: $ACTUAL_PACKAGE · $ACTUAL_VERSION_NAME ($ACTUAL_VERSION_CODE)"
+          echo "APK valid: $ACTUAL_PACKAGE · $ACTUAL_VERSION_NAME ($ACTUAL_VERSION_CODE), minSdk $ACTUAL_MIN_SDK"
           sha256sum "$APK" | tee "$GITHUB_WORKSPACE/dist/SHA256SUMS.txt"
 
       - name: Upload verified APK
@@ -241,6 +251,7 @@ jobs:
               "$BACKEND_URL/api/worker/builds/$BUILD_ID/fail" || true
             exit 0
           fi
+
       - name: Laporkan kegagalan pengiriman hasil ke dashboard
         if: failure()
         env:
@@ -261,4 +272,3 @@ jobs:
               -H 'Content-Type: application/json' --data-binary @fail.json \
               "$BACKEND_URL/api/worker/builds/$BUILD_ID/fail" || true
           fi
-
